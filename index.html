@@ -24,6 +24,15 @@
     pointer-events:none;transition:opacity .5s ease}
   .hint.off{opacity:0}
 
+  .fs{position:fixed;right:18px;top:calc(18px + env(safe-area-inset-top));
+    padding:8px 14px;font-size:12.5px;letter-spacing:.12em;color:rgba(215,235,255,.72);
+    background:rgba(255,255,255,.04);border:1px solid rgba(150,200,255,.18);
+    backdrop-filter:blur(6px);cursor:pointer;transition:.25s;border-radius:0;
+    z-index:5;display:flex;align-items:center;gap:6px}
+  .fs:active{background:rgba(255,255,255,.12)}
+  .fs.on{color:#9ef0ff;border-color:rgba(140,230,255,.45);background:rgba(90,210,255,.10)}
+  .fs svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:1.6}
+
   .gear{position:fixed;right:18px;bottom:calc(20px + env(safe-area-inset-bottom));
     padding:9px 16px;font-size:13px;letter-spacing:.12em;color:rgba(215,235,255,.82);
     background:rgba(255,255,255,.05);border:1px solid rgba(150,200,255,.22);
@@ -63,6 +72,10 @@
 <canvas id="c"></canvas>
 <div id="grain"></div>
 <div class="hint" id="hint">轻触屏幕 · 开始抽取</div>
+<button class="fs" id="fsBtn" aria-label="全屏并保持长亮">
+  <svg viewBox="0 0 16 16"><path d="M2 6V2h4M14 10v4h-4M14 6V2h-4M2 10v4h4"/></svg>
+  <span id="fsLabel">全屏</span>
+</button>
 <button class="gear" id="gear">抽取池</button>
 
 <div class="mask" id="mask"></div>
@@ -586,6 +599,69 @@
   document.getElementById('saveBtn').addEventListener('click', savePool);
   mask.addEventListener('click', closePanel);
   poolInput.addEventListener('input', updateCount);
+
+  /* ---------------- 全屏 + 屏幕长亮 ---------------- */
+  const fsBtn = document.getElementById('fsBtn');
+  const fsLabel = document.getElementById('fsLabel');
+  let wakeLock = null;
+  let wantAwake = false;
+
+  async function acquireWakeLock(){
+    if (!('wakeLock' in navigator)) return false;
+    try{
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', function(){ wakeLock = null; });
+      return true;
+    }catch(e){ wakeLock = null; return false; }
+  }
+  function releaseWakeLock(){
+    if (wakeLock){ try{ wakeLock.release(); }catch(e){} wakeLock = null; }
+  }
+
+  function isFull(){ return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+
+  function syncFsUI(){
+    const on = isFull();
+    fsBtn.classList.toggle('on', on);
+    fsLabel.textContent = on ? '退出全屏' : '全屏';
+  }
+
+  async function enterFull(){
+    const el = document.documentElement;
+    try{
+      if (el.requestFullscreen) await el.requestFullscreen({navigationUI:'hide'});
+      else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      else if (el.webkitEnterFullscreen) el.webkitEnterFullscreen();
+    }catch(e){}
+    wantAwake = true;
+    const ok = await acquireWakeLock();
+    if (!ok && !('wakeLock' in navigator)) flashHint('此浏览器不支持常亮');
+    syncFsUI();
+  }
+
+  function exitFull(){
+    wantAwake = false;
+    releaseWakeLock();
+    try{
+      if (document.exitFullscreen && document.fullscreenElement) document.exitFullscreen();
+      else if (document.webkitExitFullscreen && document.webkitFullscreenElement) document.webkitExitFullscreen();
+    }catch(e){}
+    syncFsUI();
+  }
+
+  fsBtn.addEventListener('click', function(e){
+    e.stopPropagation();
+    if (isFull()) exitFull(); else enterFull();
+  });
+
+  document.addEventListener('fullscreenchange', syncFsUI);
+  document.addEventListener('webkitfullscreenchange', syncFsUI);
+
+  // 全屏中切走再回来时，长亮需要重新申请
+  document.addEventListener('visibilitychange', function(){
+    if (document.visibilityState === 'visible' && wantAwake && !wakeLock) acquireWakeLock();
+  });
+  window.addEventListener('blur', function(){ if (wantAwake && !wakeLock) acquireWakeLock(); });
 
   /* ---------------- 尺寸 ---------------- */
   function resize(){
