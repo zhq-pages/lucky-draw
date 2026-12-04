@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#05060a">
+<title>随机抽取 · 粒子</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{width:100%;height:100%;overflow:hidden;background:#05060a;
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    color:#e8f4ff;touch-action:none;user-select:none}
+  #stage{position:fixed;inset:0;background:
+    radial-gradient(120% 80% at 50% 0%,rgba(84,70,180,.28),transparent 60%),
+    radial-gradient(100% 70% at 50% 100%,rgba(0,150,180,.18),transparent 62%),
+    #05060a}
+  #c{position:fixed;inset:0;display:block}
+  /* 细微噪点，减少深色渐变断层 */
+  #grain{position:fixed;inset:0;pointer-events:none;opacity:.045;
+    background-image:radial-gradient(#fff 0.5px,transparent 0.5px);background-size:3px 3px}
+
+  .hint{position:fixed;left:0;right:0;bottom:calc(64px + env(safe-area-inset-bottom));
+    text-align:center;font-size:13px;letter-spacing:.28em;color:rgba(190,220,255,.55);
+    pointer-events:none;transition:opacity .5s ease}
+  .hint.off{opacity:0}
+
+  .gear{position:fixed;right:18px;bottom:calc(20px + env(safe-area-inset-bottom));
+    padding:9px 16px;font-size:13px;letter-spacing:.12em;color:rgba(215,235,255,.82);
+    background:rgba(255,255,255,.05);border:1px solid rgba(150,200,255,.22);
+    backdrop-filter:blur(6px);cursor:pointer;transition:.25s;border-radius:0}
+  .gear:active{background:rgba(255,255,255,.12)}
+
+  .mask{position:fixed;inset:0;background:rgba(0,0,0,.55);opacity:0;pointer-events:none;
+    transition:opacity .28s ease;z-index:8}
+  .mask.on{opacity:1;pointer-events:auto}
+
+  .panel{position:fixed;left:0;right:0;bottom:0;z-index:9;
+    background:linear-gradient(180deg,rgba(14,18,28,.97),rgba(8,10,16,.99));
+    border-top:1px solid rgba(120,180,255,.22);
+    padding:20px 20px calc(20px + env(safe-area-inset-bottom));
+    transform:translateY(104%);transition:transform .34s cubic-bezier(.22,.8,.24,1)}
+  .panel.on{transform:translateY(0)}
+  .panel h3{font-size:14px;font-weight:600;letter-spacing:.16em;color:#cfe6ff;margin-bottom:4px}
+  .panel .sub{font-size:11.5px;color:rgba(170,200,230,.5);letter-spacing:.06em;margin-bottom:14px}
+  textarea{width:100%;height:34vh;min-height:170px;resize:none;padding:12px 14px;
+    font-size:15px;line-height:1.9;letter-spacing:.02em;color:#e6f2ff;
+    background:rgba(255,255,255,.04);border:1px solid rgba(120,180,255,.18);
+    outline:none;border-radius:0;font-family:inherit;
+    -webkit-overflow-scrolling:touch}
+  textarea:focus{border-color:rgba(120,200,255,.5);background:rgba(255,255,255,.06)}
+  .row{display:flex;gap:10px;margin-top:14px;align-items:center}
+  .count{font-size:12px;color:rgba(160,200,235,.55);letter-spacing:.06em;flex:1}
+  .btn{padding:11px 22px;font-size:14px;letter-spacing:.14em;border:1px solid rgba(120,200,255,.35);
+    background:rgba(90,180,255,.1);color:#dff0ff;cursor:pointer;border-radius:0;transition:.2s}
+  .btn:active{background:rgba(90,180,255,.24)}
+  .btn.ghost{background:transparent;border-color:rgba(255,255,255,.16);color:rgba(200,220,240,.7)}
+  ::-webkit-scrollbar{width:4px;height:4px}
+  ::-webkit-scrollbar-thumb{background:rgba(120,180,255,.3)}
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<canvas id="c"></canvas>
+<div id="grain"></div>
+<div class="hint" id="hint">轻触屏幕 · 开始抽取</div>
+<button class="gear" id="gear">抽取池</button>
+
+<div class="mask" id="mask"></div>
+<div class="panel" id="panel">
+  <h3>抽取池</h3>
+  <div class="sub">每行一项 · 保存后点击屏幕即可抽取</div>
+  <textarea id="poolInput" spellcheck="false"></textarea>
+  <div class="row">
+    <div class="count" id="count">共 0 项</div>
+    <button class="btn ghost" id="closeBtn">关闭</button>
+    <button class="btn" id="saveBtn">保存</button>
+  </div>
+</div>
+
+<script>
+(function(){
+  'use strict';
+
+  /* ---------------- 基础 ---------------- */
+  const cvs = document.getElementById('c');
+  const ctx = cvs.getContext('2d', {alpha:true});
+  const hintEl = document.getElementById('hint');
+  const panel = document.getElementById('panel');
+  const mask = document.getElementById('mask');
+  const poolInput = document.getElementById('poolInput');
+  const countEl = document.getElementById('count');
+
+  let W = 0, H = 0, DPR = 1;
+
+  const DEFAULT_POOL = ['火锅','烧烤','日料','炸鸡','螺蛳粉','麻辣烫','烤肉','炒饭','不吃了','随便'];
+
+  const store = {
+    get(k, d){ try{ const v = localStorage.getItem(k); return v===null? d : JSON.parse(v); }catch(e){ return d; } },
+    set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+  };
+
+  let pool = (function(){
+    const p = store.get('particle_pool', null);
+    if (Array.isArray(p) && p.length) return p;
+    return DEFAULT_POOL.slice();
+  })();
+
+  /* ---------------- 粒子精灵 ---------------- */
+  const PALETTE = ['#8ff6ff','#a4a0ff','#ffd58a','#ff8fd0','#c8fff0'];
+  let sprites = [];
+
+  function makeSprite(color){
+    const S = 96;
+    const cc = document.createElement('canvas');
+    cc.width = cc.height = S;
+    const g = cc.getContext('2d');
+    const grd = g.createRadialGradient(S/2, S/2, 0, S/2, S/2, S/2);
+    grd.addColorStop(0,   'rgba(255,255,255,1)');
+    grd.addColorStop(0.18, color);
+    grd.addColorStop(0.45, hexA(color, 0.35));
+    grd.addColorStop(1,   hexA(color, 0));
+    g.fillStyle = grd;
+    g.fillRect(0, 0, S, S);
+    return cc;
+  }
+  function hexA(hex, a){
+    const n = parseInt(hex.slice(1), 16);
+    return 'rgba(' + ((n>>16)&255) + ',' + ((n>>8)&255) + ',' + (n&255) + ',' + a + ')';
+  }
+
+  /* ---------------- 粒子 ---------------- */
+  let particles = [];
+  let PCOUNT = 0;
+
+  function buildParticles(){
+    const target = Math.min(4200, Math.max(1800, Math.round(W * H / 260)));
+    PCOUNT = target;
+    const old = particles;
+    particles = new Array(PCOUNT);
+    for (let i = 0; i < PCOUNT; i++){
+      const o = old[i];
+      particles[i] = {
+        x: o ? o.x : Math.random() * W,
+        y: o ? o.y : Math.random() * H,
+        vx: 0, vy: 0,
+        tx: null, ty: null,
+        pull: 0,
+        delay: 0,
+        alpha: o ? o.alpha : (0.2 + Math.random() * 0.4),
+        tAlpha: o ? o.tAlpha : (0.2 + Math.random() * 0.35),
+        c: i % PALETTE.length,
+        size: 1.1 + Math.random() * 1.7,
+        free: true
+      };
+    }
+  }
+
+  /* ---------------- 文字排版与采样 ---------------- */
+  const mcv = document.createElement('canvas');
+  const mctx = mcv.getContext('2d');
+  const FONT_STACK = '-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif';
+
+  function setFont(g, fs){ g.font = '900 ' + fs + 'px ' + FONT_STACK; }
+
+  function wrapText(text, maxW, fs){
+    setFont(mctx, fs);
+    const paragraphs = String(text).split(/\r?\n/);
+    const lines = [];
+    for (let pi = 0; pi < paragraphs.length; pi++){
+      const chars = Array.from(paragraphs[pi]);
+      let cur = '';
+      for (let i = 0; i < chars.length; i++){
+        const test = cur + chars[i];
+        if (mctx.measureText(test).width > maxW && cur.length){
+          lines.push(cur);
+          cur = chars[i];
+        } else {
+          cur = test;
+        }
+      }
+      lines.push(cur);
+    }
+    return lines.filter(function(l){ return l.length; });
+  }
+
+  function layout(text){
+    const maxW = W * 0.88, maxH = H * 0.60;
+    const chars = Array.from(String(text).replace(/\s/g, '')).length;
+    // 短词尽量单行撑满，长句才允许折行
+    const allowed = chars <= 4 ? 1 : (chars <= 9 ? 2 : 3);
+    let fs = Math.min(H * 0.46, W * 0.56, 400);
+    let lines = [String(text)];
+    for (; fs >= 26; fs -= 4){
+      lines = wrapText(text, maxW, fs);
+      const lh = fs * 1.16;
+      if (lines.length <= allowed && lines.length * lh <= maxH) break;
+    }
+    if (lines.length > 3) lines = lines.slice(0, 3);
+    return {lines: lines, fs: fs};
+  }
+
+  function samplePoints(text, targetN){
+    const lay = layout(text);
+    const fs = lay.fs, lines = lay.lines;
+    const lh = fs * 1.16;
+
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(W));
+    cv.height = Math.max(1, Math.round(H));
+    const g = cv.getContext('2d', {willReadFrequently:true});
+    g.clearRect(0, 0, cv.width, cv.height);
+    g.fillStyle = '#fff';
+    g.textAlign = 'center';
+    g.textBaseline = 'middle';
+    setFont(g, fs);
+
+    const startY = H / 2 - (lines.length - 1) * lh / 2;
+    for (let i = 0; i < lines.length; i++){
+      g.fillText(lines[i], W / 2, startY + i * lh);
+    }
+
+    const img = g.getImageData(0, 0, cv.width, cv.height).data;
+    const cw = cv.width, ch = cv.height;
+
+    // 先估算各采样间距下的点数，选最接近粒子数量的那个
+    const GAPS = [];
+    for (let gap = 3; gap <= 22; gap++) GAPS.push(gap);
+    const counts = {};
+    for (let gi = 0; gi < GAPS.length; gi++){
+      const gap = GAPS[gi];
+      let c = 0;
+      for (let y = 0; y < ch; y += gap){
+        const rowOff = (y * cw) * 4;
+        for (let x = 0; x < cw; x += gap){
+          if (img[rowOff + x * 4 + 3] > 128) c++;
+        }
+      }
+      counts[gap] = c;
+    }
+    const limit = Math.max(120, Math.round((targetN || 1600) * 1.02));
+    let useGap = GAPS[GAPS.length - 1];
+    for (let gi = 0; gi < GAPS.length; gi++){
+      const g = GAPS[gi];
+      if (counts[g] <= limit){ useGap = g; break; }
+    }
+
+    const best = [];
+    for (let y = 0; y < ch; y += useGap){
+      const rowOff = (y * cw) * 4;
+      for (let x = 0; x < cw; x += useGap){
+        if (img[rowOff + x * 4 + 3] > 128){
+          best.push({
+            x: x + (Math.random() - 0.5) * useGap * 0.9,
+            y: y + (Math.random() - 0.5) * useGap * 0.9
+          });
+        }
+      }
+    }
+    // 打散顺序，避免逐行推进的机械感
+    for (let i = best.length - 1; i > 0; i--){
+      const j = (Math.random() * (i + 1)) | 0;
+      const t = best[i]; best[i] = best[j]; best[j] = t;
+    }
+    return best;
+  }
+
+  /* ---------------- 状态与流程 ---------------- */
+  let phase = 'idle';          // idle | explode | gather
+  let currentText = '';
+  let lastPick = '';
+  let timers = [];
+
+  function clearTimers(){
+    for (let i = 0; i < timers.length; i++) clearTimeout(timers[i]);
+    timers = [];
+  }
+  function later(fn, ms){ timers.push(setTimeout(fn, ms)); }
+
+  function assignTargets(text, fast){
+    const pts = samplePoints(text, particles.length * 0.94);
+    const n = Math.min(pts.length, particles.length);
+    let minX = Infinity, maxX = -Infinity;
+    for (let i = 0; i < n; i++){
+      if (pts[i].x < minX) minX = pts[i].x;
+      if (pts[i].x > maxX) maxX = pts[i].x;
+    }
+    const spanX = Math.max(1, maxX - minX);
+    for (let i = 0; i < particles.length; i++){
+      const p = particles[i];
+      if (i < n){
+        p.tx = pts[i].x;
+        p.ty = pts[i].y;
+        p.pull = 1;
+        p.delay = fast ? 0 : (Math.random() * 220);
+        p.tAlpha = 0.92;
+        p.size = 1.0 + Math.random() * 1.2;
+        // 横向渐变上色：左青 → 紫 → 金 → 粉
+        const t = (pts[i].x - minX) / spanX;
+        p.c = Math.min(PALETTE.length - 1, Math.max(0, Math.round(t * (PALETTE.length - 1))));
+        p.free = false;
+      } else {
+        p.tx = null; p.ty = null; p.pull = 0;
+        p.tAlpha = 0.10;
+        p.free = true;
+      }
+    }
+  }
+
+  function explode(){
+    phase = 'explode';
+    playExplode();
+    vibrate([12, 26, 16]);
+    for (let i = 0; i < particles.length; i++){
+      const p = particles[i];
+      const cx = W / 2, cy = H / 2;
+      let a = Math.atan2(p.y - cy, p.x - cx) + (Math.random() - 0.5) * 1.6;
+      const sp = 5 + Math.random() * 15;
+      p.vx = Math.cos(a) * sp;
+      p.vy = Math.sin(a) * sp;
+      p.tx = null; p.ty = null; p.pull = 0;
+      p.tAlpha = 0.55;
+      p.free = true;
+      p.delay = 0;
+    }
+  }
+
+  function gather(text){
+    phase = 'gather';
+    currentText = text;
+    assignTargets(text, false);
+    later(function(){ playChime(); vibrate([0, 8]); }, 520);
+    later(function(){ if (phase === 'gather') phase = 'formed'; }, 900);
+  }
+
+  function draw(mode){
+    clearTimers();
+    if (pool.length === 0){
+      flashHint('抽取池是空的');
+      return;
+    }
+    let next = pickFromPool();
+    if (mode === 'idle'){
+      hintEl.classList.add('off');
+      gather(next);
+      return;
+    }
+    // 已有文字：先扩散，再聚新字
+    explode();
+    later(function(){ gather(next); }, 430);
+  }
+
+  function pickFromPool(){
+    if (pool.length === 1) return pool[0];
+    let v = pool[(Math.random() * pool.length) | 0];
+    let guard = 0;
+    while (v === lastPick && guard++ < 12){
+      v = pool[(Math.random() * pool.length) | 0];
+    }
+    lastPick = v;
+    return v;
+  }
+
+  let hintTimer = null;
+  function flashHint(msg){
+    hintEl.textContent = msg;
+    hintEl.classList.remove('off');
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(function(){
+      hintEl.textContent = '轻触屏幕 · 再次抽取';
+    }, 1600);
+  }
+
+  /* ---------------- 音效 ---------------- */
+  let actx = null;
+  function audio(){
+    if (!actx){
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try{ actx = new AC(); }catch(e){ return null; }
+    }
+    if (actx.state === 'suspended') actx.resume();
+    return actx;
+  }
+
+  function noiseBuffer(ctxA, dur){
+    const len = Math.floor(ctxA.sampleRate * dur);
+    const buf = ctxA.createBuffer(1, len, ctxA.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    return buf;
+  }
+
+  // 扩散：低频冲击 + 噪声下扫
+  function playExplode(){
+    const a = audio(); if (!a) return;
+    const t = a.currentTime;
+
+    const src = a.createBufferSource();
+    src.buffer = noiseBuffer(a, 0.45);
+    const bp = a.createBiquadFilter();
+    bp.type = 'bandpass'; bp.Q.value = 1.1;
+    bp.frequency.setValueAtTime(2400, t);
+    bp.frequency.exponentialRampToValueAtTime(240, t + 0.4);
+    const g = a.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.30, t + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.45);
+    src.connect(bp).connect(g).connect(a.destination);
+    src.start(t); src.stop(t + 0.48);
+
+    const osc = a.createOscillator();
+    const og = a.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(180, t);
+    osc.frequency.exponentialRampToValueAtTime(46, t + 0.35);
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(0.34, t + 0.02);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.4);
+    osc.connect(og).connect(a.destination);
+    osc.start(t); osc.stop(t + 0.42);
+  }
+
+  // 聚合成字：上升气流 + 水晶音
+  function playChime(){
+    const a = audio(); if (!a) return;
+    const t = a.currentTime;
+
+    const src = a.createBufferSource();
+    src.buffer = noiseBuffer(a, 0.35);
+    const hp = a.createBiquadFilter();
+    hp.type = 'highpass'; hp.frequency.setValueAtTime(600, t);
+    hp.frequency.exponentialRampToValueAtTime(4200, t + 0.3);
+    const g = a.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.13, t + 0.06);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.34);
+    src.connect(hp).connect(g).connect(a.destination);
+    src.start(t); src.stop(t + 0.36);
+
+    [1046.5, 1568.0, 2093.0].forEach(function(f, i){
+      const o = a.createOscillator();
+      const og = a.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(f, t);
+      const st = t + i * 0.045;
+      og.gain.setValueAtTime(0.0001, st);
+      og.gain.exponentialRampToValueAtTime(0.11 / (i + 1), st + 0.01);
+      og.gain.exponentialRampToValueAtTime(0.0001, st + 0.75);
+      o.connect(og).connect(a.destination);
+      o.start(st); o.stop(st + 0.8);
+    });
+  }
+
+  function vibrate(pattern){
+    if (navigator.vibrate) { try{ navigator.vibrate(pattern); }catch(e){} }
+  }
+
+  /* ---------------- 渲染循环 ---------------- */
+  let time = 0, lastT = 0;
+
+  function loop(now){
+    if (!lastT) lastT = now;
+    let dt = now - lastT;
+    lastT = now;
+    if (dt > 50) dt = 50;
+    time += dt / 1000;
+    const dtf = Math.min(dt / 16.667, 2);
+
+    // 拖尾式清屏
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = 'rgba(5,6,10,0.26)';
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.globalCompositeOperation = 'lighter';
+
+    for (let i = 0; i < particles.length; i++){
+      const p = particles[i];
+
+      if (p.delay > 0) p.delay -= dt;
+
+      if (p.tx !== null && p.delay <= 0){
+        const k = 0.085;
+        p.vx += (p.tx - p.x) * k * p.pull * dtf;
+        p.vy += (p.ty - p.y) * k * p.pull * dtf;
+        const damp = Math.pow(0.80, dtf);
+        p.vx *= damp; p.vy *= damp;
+      } else {
+        const damp = Math.pow(0.975, dtf);
+        p.vx *= damp; p.vy *= damp;
+        if (p.free && p.tx === null && phase === 'idle'){
+          p.vx += (Math.random() - 0.5) * 0.09 * dtf;
+          p.vy += (Math.random() - 0.5) * 0.09 * dtf;
+        }
+        if (p.tx === null){ /* 位移统一在下方处理 */ }
+      }
+
+      // 温和扰动，让字面有呼吸感
+      const turb = p.tx !== null ? 0.055 : 0.03;
+      p.vx += Math.sin(p.y * 0.014 + time * 0.9) * turb * dtf;
+      p.vy += Math.cos(p.x * 0.012 + time * 0.8) * turb * dtf;
+
+      p.x += p.vx * dtf;
+      p.y += p.vy * dtf;
+      if (p.tx === null){
+        if (p.x < -24) p.x = W + 24; else if (p.x > W + 24) p.x = -24;
+        if (p.y < -24) p.y = H + 24; else if (p.y > H + 24) p.y = -24;
+      }
+
+      p.alpha += (p.tAlpha - p.alpha) * Math.min(1, 0.09 * dtf);
+
+      const sp = Math.min(1, Math.hypot(p.vx, p.vy) / 9);
+      const size = p.size * (2.2 + sp * 2.0);
+      ctx.globalAlpha = Math.max(0, Math.min(1, p.alpha * (0.55 + sp * 0.7)));
+      ctx.drawImage(sprites[p.c], p.x - size / 2, p.y - size / 2, size, size);
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    requestAnimationFrame(loop);
+  }
+
+  /* ---------------- 交互 ---------------- */
+  let pointerDownT = 0, pointerX = 0, pointerY = 0, lastFired = 0;
+
+  function onTap(x, y){
+    if (panel.classList.contains('on')) return;
+    if (Date.now() - lastFired < 260) return;
+    lastFired = Date.now();
+    audio();
+    draw(currentText ? 'again' : 'idle');
+  }
+
+  cvs.addEventListener('pointerdown', function(e){
+    pointerDownT = Date.now(); pointerX = e.clientX; pointerY = e.clientY;
+  });
+  cvs.addEventListener('pointerup', function(e){
+    if (Date.now() - pointerDownT > 900) return;
+    if (Math.hypot(e.clientX - pointerX, e.clientY - pointerY) > 24) return;
+    onTap(e.clientX, e.clientY);
+  });
+  // 兜底：部分环境 pointerup 不触发
+  cvs.addEventListener('click', function(e){
+    // 已在 pointerup 处理过就跳过，避免连抽两次
+    if (Date.now() - lastFired < 400) return;
+    onTap(e.clientX, e.clientY);
+  });
+  window.addEventListener('keydown', function(e){
+    if (e.code === 'Space' || e.code === 'Enter'){
+      e.preventDefault();
+      onTap(W / 2, H / 2);
+    }
+  });
+
+  /* ---------------- 面板 ---------------- */
+  function openPanel(){
+    poolInput.value = pool.join('\n');
+    updateCount();
+    panel.classList.add('on');
+    mask.classList.add('on');
+  }
+  function closePanel(){
+    panel.classList.remove('on');
+    mask.classList.remove('on');
+  }
+  function updateCount(){
+    const arr = poolInput.value.split(/\r?\n/).map(function(s){ return s.trim(); })
+      .filter(function(s){ return s.length; });
+    countEl.textContent = '共 ' + arr.length + ' 项';
+  }
+  function savePool(){
+    const arr = poolInput.value.split(/\r?\n/).map(function(s){ return s.trim(); })
+      .filter(function(s){ return s.length; });
+    if (!arr.length){ flashHint('至少保留一项'); return; }
+    pool = arr;
+    store.set('particle_pool', pool);
+    lastPick = '';
+    closePanel();
+    if (currentText){ draw('again'); }
+  }
+
+  document.getElementById('gear').addEventListener('click', function(e){
+    e.stopPropagation();
+    openPanel();
+  });
+  document.getElementById('closeBtn').addEventListener('click', closePanel);
+  document.getElementById('saveBtn').addEventListener('click', savePool);
+  mask.addEventListener('click', closePanel);
+  poolInput.addEventListener('input', updateCount);
+
+  /* ---------------- 尺寸 ---------------- */
+  function resize(){
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    cvs.width = Math.round(W * DPR);
+    cvs.height = Math.round(H * DPR);
+    cvs.style.width = W + 'px';
+    cvs.style.height = H + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    ctx.fillStyle = '#05060a';
+    ctx.fillRect(0, 0, W, H);
+    buildParticles();
+    if (currentText && (phase === 'gather' || phase === 'formed')) assignTargets(currentText, true);
+  }
+
+  let rzTimer = null;
+  window.addEventListener('resize', function(){
+    clearTimeout(rzTimer);
+    rzTimer = setTimeout(resize, 180);
+  });
+  window.addEventListener('orientationchange', function(){
+    setTimeout(resize, 300);
+  });
+
+  /* ---------------- 启动 ---------------- */
+  sprites = PALETTE.map(makeSprite);
+  resize();
+  requestAnimationFrame(loop);
+
+  // 首次静置一会儿后，若一直没交互，提示点击
+  setTimeout(function(){
+    hintEl.textContent = '轻触屏幕 · 开始抽取';
+  }, 1200);
+})();
+</script>
+</body>
+</html>
